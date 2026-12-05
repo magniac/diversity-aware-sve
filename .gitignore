@@ -1,3 +1,28 @@
 __pycache__/
 data/
 checkpoints/
+
+# Local Python environment
+.venv/
+venv/
+__pycache__/
+.DS_Store
+
+# Datasets and generated experiment artifacts
+data/
+datasets/
+evaluation/
+checkpoints/
+runs/
+logs/
+*.log
+
+# Model weights
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
+# Local credentials
+.env
+.env.*

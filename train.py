@@ -11,6 +11,8 @@ from torchvision import datasets, transforms
 
 from sve import SVE
 
+from tqdm.auto import tqdm
+
 # name: (class, num_classes, train kwargs, val kwargs or None, test kwargs)
 DATASETS = {
     "flowers102": (datasets.Flowers102, 102, {"split": "train"}, {"split": "val"}, {"split": "test"}),
@@ -41,6 +43,9 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--amp", action="store_true")
     p.add_argument("--out", default="checkpoints")
+    p.add_argument("--max_train_samples", type=int, default=None)
+    p.add_argument("--max_val_samples", type=int, default=None)
+    p.add_argument("--max_test_samples", type=int, default=None)
     return p.parse_args()
 
 
@@ -70,41 +75,95 @@ def get_loaders(args):
         val_ds = Subset(make(train_kw, eval_tf), idx[:n_val])
         train_ds = Subset(train_ds, idx[n_val:])
 
-    loader = lambda ds, shuffle: DataLoader(ds, args.batch_size, shuffle=shuffle,
-                                            num_workers=args.num_workers, pin_memory=True)
+        # Optionally use a smaller training subset for experiments
+    if args.max_train_samples is not None:
+        n_samples = min(args.max_train_samples, len(train_ds))
+        rng = np.random.default_rng(args.seed)
+        indices = rng.choice(len(train_ds), size=n_samples, replace=False)
+        train_ds = Subset(train_ds, indices.tolist())
+
+        # Optionally reduce validation and test sets for diagnostics
+    if args.max_val_samples is not None:
+        n = min(args.max_val_samples, len(val_ds))
+        rng = np.random.default_rng(args.seed)
+        indices = rng.choice(len(val_ds), size=n, replace=False)
+        val_ds = Subset(val_ds, indices.tolist())
+
+    if args.max_test_samples is not None:
+        n = min(args.max_test_samples, len(test_ds))
+        rng = np.random.default_rng(args.seed + 1)
+        indices = rng.choice(len(test_ds), size=n, replace=False)
+        test_ds = Subset(test_ds, indices.tolist())
+
+    loader = lambda ds, shuffle: DataLoader(
+        ds,
+        batch_size=args.batch_size,
+        shuffle=shuffle,
+        num_workers=args.num_workers,
+        pin_memory=(args.device == "cuda")
+    )
+
     print(f"Train: {len(train_ds)}, Val: {len(val_ds)}, Test: {len(test_ds)}")
-    return loader(train_ds, True), loader(val_ds, False), loader(test_ds, False), num_classes
+
+    return (
+        loader(train_ds, True),
+        loader(val_ds, False),
+        loader(test_ds, False),
+        num_classes
+    )
 
 
 def train_one_epoch(model, loader, optimizer, scaler, args):
     model.train()
-    loss_sum, correct, n = 0.0, 0, 0
-    for x, y in loader:
+    loss_sum = torch.zeros((), device=args.device)
+    correct = torch.zeros((), device=args.device)
+    n = 0
+
+    pbar = tqdm(loader, desc="Training", leave=True)
+
+    for x, y in pbar:
         x, y = x.to(args.device), y.to(args.device)
+
         with torch.autocast(args.device, enabled=args.amp):
             logits = model(x)  # [B, M, C]
-            # every member is trained on the full batch with its own CE loss
-            loss = F.cross_entropy(logits.flatten(0, 1), y.repeat_interleave(args.n_members))
+
+            # Every member is trained on the full batch
+            loss = F.cross_entropy(
+                logits.flatten(0, 1),
+                y.repeat_interleave(args.n_members)
+            )
+
         optimizer.zero_grad()
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(), args.grad_clip
+        )
+
         scaler.step(optimizer)
         scaler.update()
-        loss_sum += loss.detach().item() * len(y)
-        correct += logits.mean(1).argmax(1).eq(y).sum().item()
-        n += len(y)
-    return loss_sum / n, correct / n
+
+        # Keep metric accumulation on GPU
+        with torch.no_grad():
+            loss_sum += loss.detach() * len(y)
+            correct += logits.detach().mean(1).argmax(1).eq(y).sum()
+            n += len(y)
+
+    # Synchronize once per epoch instead of twice per batch
+    return loss_sum.item() / n, correct.item() / n
 
 
 @torch.no_grad()
-def predict(model, loader, device):
+def predict(model, loader, device, desc="Evaluation"):
     """Ensemble prediction = mean of member logits."""
     model.eval()
     logits, labels = [], []
-    for x, y in loader:
+
+    for x, y in tqdm(loader, desc=desc, leave=True):
         logits.append(model(x.to(device)).float().mean(1).cpu())
         labels.append(y)
+
     return torch.cat(logits), torch.cat(labels)
 
 
@@ -147,7 +206,11 @@ def fit_temperature(logits, labels):
 
 def main():
     args = parse_args()
-    args.device = "cuda" if torch.cuda.is_available() else "cpu"
+    args.device = (
+    "cuda" if torch.cuda.is_available()
+    else "mps" if torch.backends.mps.is_available()
+    else "cpu"
+    )
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -175,7 +238,9 @@ def main():
     for epoch in range(args.epochs):
         train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, scaler, args)
         scheduler.step()
-        val_acc = metrics(*predict(model, val_loader, args.device))["acc"]
+        val_acc = metrics(
+            *predict(model, val_loader, args.device, desc="Validation")
+        )["acc"]
         print(f"Epoch {epoch + 1}/{args.epochs} | train_loss={train_loss:.4f} "
               f"train_acc={train_acc:.4f} | val_acc={val_acc:.4f}")
         if val_acc > best:
@@ -183,8 +248,14 @@ def main():
             torch.save(model.state_dict(), ckpt)
 
     model.load_state_dict(torch.load(ckpt, map_location=args.device))
-    val_logits, val_labels = predict(model, val_loader, args.device)
-    test_logits, test_labels = predict(model, test_loader, args.device)
+
+    val_logits, val_labels = predict(
+        model, val_loader, args.device, desc="Final validation"
+    )
+    test_logits, test_labels = predict(
+        model, test_loader, args.device, desc="Testing"
+    )
+
     T = fit_temperature(val_logits, val_labels)
 
     print(f"\nBest val acc: {best:.4f}")
