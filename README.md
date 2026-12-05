@@ -71,11 +71,11 @@ In a **paired bootstrap** (2,000 validation-example resamples), logit-based vers
 
 ## Setup
 
-\`\`\`bash
+```bash
 git clone https://github.com/magniac/diversity-aware-sve.git
 cd diversity-aware-sve
 pip install -r requirements.txt
-\`\`\`
+```
 
 The pretrained DINO backbone and CIFAR-100 dataset are downloaded as needed.
 
@@ -83,52 +83,52 @@ The pretrained DINO backbone and CIFAR-100 dataset are downloaded as needed.
 
 **Baseline:**
 
-\`\`\`bash
+```bash
 python train_resumable.py --dataset cifar100 --epochs 10 --warmup_epochs 2 \
   --n_members 4 --batch_size 16 --max_train_samples 20000 \
   --num_workers 0 --out checkpoints/baseline_20k_10ep
-\`\`\`
+```
 
 **Unit-normalized probability-based difficulty:**
 
-\`\`\`bash
+```bash
 python train_diversity_adaptive_resumable.py --dataset cifar100 \
   --epochs 10 --warmup_epochs 2 --n_members 4 --batch_size 16 \
   --max_train_samples 20000 --num_workers 0 --lambda_div 1.0 \
   --div_warmup_fraction 0.5 --difficulty_gamma 2.0 \
   --weight_mode batch_unit \
   --out checkpoints/diversity_20k_10ep_batch_unit
-\`\`\`
+```
 
 **Unit-normalized logit-based difficulty:**
 
-\`\`\`bash
+```bash
 python train_diversity_logit_difficulty_resumable.py --dataset cifar100 \
   --epochs 10 --warmup_epochs 2 --n_members 4 --batch_size 16 \
   --max_train_samples 20000 --num_workers 0 --lambda_div 1.0 \
   --div_warmup_fraction 0.5 --difficulty_gamma 2.0 \
   --weight_mode batch_unit --difficulty_source logit \
   --out checkpoints/diversity_20k_10ep_batch_unit_logitdifficulty
-\`\`\`
+```
 
 **Evaluate both logit- and probability-averaged predictions:**
 
-\`\`\`bash
+```bash
 python evaluate_sve_diversity.py \
   --baseline checkpoints/baseline_20k_10ep/sve_cifar100_M4.pth \
   --diversity checkpoints/diversity_20k_10ep_batch_unit/sve_cifar100_M4.pth \
   --split val --max_train_samples 20000 --batch_size 16 --num_workers 0 \
   --out evaluation/20k_batch_unit_dual_aggregation
-\`\`\`
+```
 
 **Paired bootstrap comparison** (run the evaluator for each model first):
 
-\`\`\`bash
+```bash
 python bootstrap_sve_aggregation.py \
   --prob-difficulty evaluation/20k_batch_unit_dual_aggregation/val_examples.csv \
   --logit-difficulty evaluation/20k_batch_unit_logitdifficulty_dual/val_examples.csv \
   --n-boot 2000 --out evaluation/batch_unit_bootstrap
-\`\`\`
+```
 
 Other experimental trainers (`train_diversity*.py`) record earlier regularization and weighting ablations. Checkpoints, datasets, and generated evaluation directories are excluded from Git.
 
